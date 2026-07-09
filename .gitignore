@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# IDE 本地配置
+.idea/
+.vscode/
+
+# PyInstaller 与构建产物
+build/
+dist/
+*.spec
+
+# 运行时数据
+logs/
+config/*.local.json
+
+# 操作系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store
