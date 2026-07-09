@@ -18,7 +18,6 @@ venv/
 # PyInstaller 与构建产物
 build/
 dist/
-*.spec
 
 # 运行时数据
 logs/

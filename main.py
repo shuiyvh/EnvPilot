@@ -1,16 +1,103 @@
-# This is a sample Python script.
+"""EnvPilot 应用入口。"""
 
-# Press Shift+F10 to execute it or replace it with your code.
-# Press Double Shift to search everywhere for classes, files, tool windows, actions, and settings.
+from __future__ import annotations
+
+import ctypes
+import logging
+from logging.handlers import RotatingFileHandler
+import sys
+import traceback
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication, QMessageBox
+from qfluentwidgets import Theme, setTheme
+
+from ui.main_window import MainWindow
+from utils.app_paths import AppPaths
 
 
-def print_hi(name):
-    # Use a breakpoint in the code line below to debug your script.
-    print(f'Hi, {name}')  # Press Ctrl+F8 to toggle the breakpoint.
+def handle_unhandled_exception(
+    exception_type: type[BaseException],
+    exception: BaseException,
+    exception_traceback,
+) -> None:
+    """记录未捕获异常，并向用户显示可操作的中文提示。"""
+    if issubclass(exception_type, KeyboardInterrupt):
+        sys.__excepthook__(exception_type, exception, exception_traceback)
+        return
+
+    logging.critical(
+        "应用发生未处理异常：%s",
+        "".join(traceback.format_exception(exception_type, exception, exception_traceback)),
+    )
+    QMessageBox.critical(
+        None,
+        "EnvPilot 运行异常",
+        "应用遇到未处理的错误，请重新打开应用；如问题持续，请查看日志文件。",
+    )
 
 
-# Press the green button in the gutter to run the script.
-if __name__ == '__main__':
-    print_hi('PyCharm')
+def configure_logging(paths: AppPaths) -> None:
+    """初始化滚动日志，限制长期运行产生的磁盘占用。"""
+    file_handler = RotatingFileHandler(
+        paths.log_dir / "envpilot.log",
+        maxBytes=2 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[
+            file_handler,
+            logging.StreamHandler(),
+        ],
+        force=True,
+    )
 
-# See PyCharm help at https://www.jetbrains.com/help/pycharm/
+
+def configure_windows_app_id() -> None:
+    """设置独立应用标识，保证 Windows 任务栏正确显示应用图标。"""
+    if sys.platform != "win32":
+        return
+
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "EnvPilot.Desktop.1"
+        )
+    except (AttributeError, OSError):
+        logging.warning("设置 Windows 应用标识失败，将使用系统默认标识")
+
+
+def main() -> int:
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    try:
+        paths = AppPaths.create()
+    except OSError as error:
+        QMessageBox.critical(
+            None,
+            "EnvPilot 启动失败",
+            f"无法创建用户数据目录，请检查目录权限或磁盘状态。\n原因：{error}",
+        )
+        return 1
+
+    configure_logging(paths)
+    sys.excepthook = handle_unhandled_exception
+    configure_windows_app_id()
+    app.setApplicationName("EnvPilot")
+    app.setApplicationDisplayName("EnvPilot")
+    app.setOrganizationName("EnvPilot")
+    app.setWindowIcon(QIcon(str(paths.resource("envpilot.ico"))))
+    setTheme(Theme.LIGHT)
+
+    window = MainWindow(paths)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
