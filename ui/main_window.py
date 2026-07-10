@@ -98,10 +98,14 @@ class MainWindow(QMainWindow):
         self._project_config_page = ProjectConfigPage(
             self._environment_service,
             self._group_service,
+            self._settings_service,
         )
         self._project_config_page.variables_changed.connect(self._variable_page_refresh)
         self._overview_page = OverviewPage()
         self._settings_page = SettingsPage(self._settings_service)
+        self._settings_page.settings_changed.connect(
+            lambda settings: self._project_config_page.refresh_ai_status()
+        )
         self._test_page = TestPage()
 
         sidebar = QFrame(container)
@@ -182,6 +186,21 @@ class MainWindow(QMainWindow):
         if self._toast_manager:
             self._toast_manager.relayout()
 
+    def closeEvent(self, event) -> None:
+        """网络任务执行期间阻止直接销毁线程，避免退出时崩溃。"""
+        if (
+            self._project_config_page.has_active_task()
+            or self._settings_page.has_active_task()
+        ):
+            AppMessageBox.warning(
+                self,
+                "任务仍在执行",
+                "AI 请求尚未结束，请等待当前任务完成后再关闭 EnvPilot。",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _navigation_button(
         self,
         text: str,
@@ -211,16 +230,17 @@ class MainWindow(QMainWindow):
                 button.setChecked(False)
             self._group_button_group.setExclusive(True)
             return
+        if page_name == "项目配置":
+            self._project_config_page.refresh_groups()
+            self._project_config_page.refresh_ai_status()
+            self._stack.setCurrentWidget(self._project_config_page)
+            return
         if page_name == "分组管理":
             self._group_page.set_available_variables(
                 self._variable_page.variable_names
             )
             self._group_page.refresh()
             self._stack.setCurrentWidget(self._group_page)
-            return
-        if page_name == "项目配置":
-            self._project_config_page.refresh_groups()
-            self._stack.setCurrentWidget(self._project_config_page)
             return
         if page_name == "设置":
             self._settings_page.load()
@@ -686,11 +706,75 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
             }
             QPushButton#secondaryButton {
-                min-height: 38px;
+                min-height: 36px;
                 padding: 0 14px;
                 border: 1px solid #d0d5dd;
                 border-radius: 6px;
                 background: #ffffff;
+            }
+            QPushButton#primaryButton {
+                min-height: 36px;
+                padding: 0 16px;
+                border: 1px solid #0067c0;
+                border-radius: 6px;
+                background: #0067c0;
+                color: #ffffff;
+                font-weight: 600;
+            }
+            QPushButton#primaryButton:hover {
+                background: #005ba9;
+                border-color: #005ba9;
+            }
+            QPushButton#primaryButton:disabled {
+                background: #a8c9e8;
+                border-color: #a8c9e8;
+                color: #f7fbff;
+            }
+            QFrame#projectConfigCard, QFrame#workspacePanel {
+                background: #ffffff;
+                border: 1px solid #e4e7ec;
+                border-radius: 10px;
+            }
+            QLabel#panelTitle, QLabel#sectionTitle {
+                font-size: 16px;
+                font-weight: 600;
+                color: #1f2937;
+            }
+            QLabel#panelDescription, QLabel#workspaceHint {
+                color: #667085;
+                font-size: 12px;
+            }
+            QLabel#workspaceHint {
+                padding-left: 2px;
+            }
+            QLabel#aiStatusBadge {
+                min-height: 26px;
+                padding: 0 10px;
+                border-radius: 13px;
+                color: #a15c00;
+                background: #fff7e8;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QLabel#aiStatusBadge[connected="true"] {
+                color: #067647;
+                background: #ecfdf3;
+            }
+            QLabel#connectionStatus {
+                color: #667085;
+                font-size: 12px;
+            }
+            QTableWidget#configTable {
+                background: #ffffff;
+                border: 1px solid #eaecf0;
+                border-radius: 8px;
+                gridline-color: #eaecf0;
+                outline: none;
+            }
+            QTableWidget#configTable::item {
+                min-height: 32px;
+                padding: 6px 8px;
+                border-bottom: 1px solid #f2f4f7;
             }
             QTableWidget#variableTable {
                 background: #ffffff;

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+import shutil
 import urllib.error
 import urllib.request
+from datetime import datetime
+from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
@@ -317,6 +319,8 @@ class OpenAIConfigAnalysisService:
     """调用 OpenAI Responses API 生成环境变量建议。"""
 
     ENDPOINT = "https://api.openai.com/v1/responses"
+    REQUEST_TIMEOUT_SECONDS = 60
+    MAX_CONFIG_CHARACTERS = 500_000
 
     def analyze(
         self,
@@ -326,12 +330,36 @@ class OpenAIConfigAnalysisService:
         project_prefix: str,
         bundle: MaskedConfigBundle,
         selected_files: list[str],
+        base_url: str = "https://api.openai.com/v1",
+        provider: str = "openai",
     ) -> ConfigAnalysisResult:
         if not api_key.strip():
-            raise EnvironmentServiceError("请先填写 OpenAI API Key 或设置 OPENAI_API_KEY")
+            raise EnvironmentServiceError("请先在“设置 → AI 设置”中填写 API Key")
+        if not base_url.strip():
+            raise EnvironmentServiceError("请先在“设置 → AI 设置”中填写模型地址")
+        config_characters = sum(
+            len(bundle.masked_contents.get(relative_path, ""))
+            for relative_path in selected_files
+        )
+        if config_characters > self.MAX_CONFIG_CHARACTERS:
+            raise EnvironmentServiceError(
+                "所选配置内容过大，请减少文件数量后重试"
+            )
         payload = self._build_payload(model, project_name, project_prefix, bundle, selected_files)
+        endpoint = base_url.rstrip("/")
+        if provider in {"deepseek", "openai-compatible"}:
+            return self._analyze_chat_completions(
+                endpoint,
+                api_key,
+                model,
+                project_name,
+                project_prefix,
+                bundle,
+                selected_files,
+                "deepseek-chat" if provider == "deepseek" else "gpt-4.1-mini",
+            )
         request = urllib.request.Request(
-            self.ENDPOINT,
+            endpoint + "/responses",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {api_key.strip()}",
@@ -340,14 +368,79 @@ class OpenAIConfigAnalysisService:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            with urllib.request.urlopen(
+                request,
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
+            ) as response:
                 data = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="ignore")
             raise EnvironmentServiceError(f"AI 分析请求失败：HTTP {error.code}，{detail}") from error
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             raise EnvironmentServiceError(f"AI 分析请求失败：{error}") from error
-        return self._parse_result(data, project_name, project_prefix, bundle)
+        return self._parse_result(
+            data,
+            project_name,
+            project_prefix,
+            bundle,
+            selected_files,
+        )
+
+    def _analyze_chat_completions(
+        self,
+        endpoint: str,
+        api_key: str,
+        model: str,
+        project_name: str,
+        project_prefix: str,
+        bundle: MaskedConfigBundle,
+        selected_files: list[str],
+        default_model: str,
+    ) -> ConfigAnalysisResult:
+        """兼容 DeepSeek 与 OpenAI 兼容服务的 Chat Completions 协议。"""
+        response_payload = self._build_payload(
+            model, project_name, project_prefix, bundle, selected_files
+        )
+        messages = [dict(message) for message in response_payload["input"]]
+        schema = response_payload["text"]["format"]["schema"]
+        messages[-1]["content"] += (
+            "\n\n返回内容必须是单个 JSON 对象，并严格满足以下 Schema：\n"
+            + json.dumps(schema, ensure_ascii=False)
+        )
+        request_payload = {
+            "model": model.strip() or default_model,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+        }
+        request = urllib.request.Request(
+            endpoint + "/chat/completions",
+            data=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key.strip()}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
+            ) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            content = data["choices"][0]["message"]["content"]
+            return self._parse_result(
+                {"output_text": content},
+                project_name,
+                project_prefix,
+                bundle,
+                selected_files,
+            )
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
+            raise EnvironmentServiceError("模型返回内容不符合预期") from error
+        except urllib.error.HTTPError as error:
+            raise EnvironmentServiceError(f"AI 分析请求失败：HTTP {error.code}") from error
+        except (urllib.error.URLError, TimeoutError) as error:
+            raise EnvironmentServiceError(f"AI 分析请求失败：{error}") from error
 
     def _build_payload(
         self,
@@ -457,6 +550,7 @@ class OpenAIConfigAnalysisService:
         project_name: str,
         project_prefix: str,
         bundle: MaskedConfigBundle,
+        selected_files: list[str],
     ) -> ConfigAnalysisResult:
         text = data.get("output_text", "")
         if not text:
@@ -466,10 +560,11 @@ class OpenAIConfigAnalysisService:
         except json.JSONDecodeError as error:
             raise EnvironmentServiceError("AI 返回内容不是有效 JSON") from error
         variables = [
-            self._parse_variable(item, project_prefix, bundle)
+            self._parse_variable(item, project_prefix, bundle, selected_files)
             for item in payload.get("variables", [])
             if isinstance(item, dict)
         ]
+        self._validate_suggestions(variables, bundle, selected_files)
         risks = [
             ConfigRiskItem(
                 level=str(item.get("level", "")),
@@ -490,20 +585,50 @@ class OpenAIConfigAnalysisService:
             ],
         )
 
+    @staticmethod
+    def _validate_suggestions(
+        variables: list[EnvVariableSuggestion],
+        bundle: MaskedConfigBundle,
+        selected_files: list[str],
+    ) -> None:
+        """拒绝模型产生的冲突或越界来源，避免进入后续写入链路。"""
+        names: set[str] = set()
+        available_files = set(selected_files)
+        for item in variables:
+            key = item.name.casefold()
+            if key in names:
+                raise EnvironmentServiceError(f"AI 返回了重复环境变量：{item.name}")
+            names.add(key)
+            if item.source_file not in available_files:
+                raise EnvironmentServiceError(
+                    f"AI 返回了未选择的来源文件：{item.source_file}"
+                )
+            if not item.source_path:
+                raise EnvironmentServiceError(f"AI 返回的变量缺少来源路径：{item.name}")
+            if any(value in item.replacement for value in bundle.mapping.values()):
+                raise EnvironmentServiceError("AI 返回内容疑似包含本地敏感值，已拒绝处理")
+
     def _parse_variable(
         self,
         item: dict[str, Any],
         project_prefix: str,
         bundle: MaskedConfigBundle,
+        selected_files: list[str],
     ) -> EnvVariableSuggestion:
         name = self._normalize_variable_name(str(item.get("name", "")), project_prefix)
+        if not name or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+            raise EnvironmentServiceError("AI 返回了不合法的环境变量名称")
         replacement = str(item.get("replacement", "")).strip()
         default_value = str(item.get("defaultValue", "")).strip()
+        source_file = self._resolve_source_file(
+            str(item.get("sourceFile", "")).strip(),
+            selected_files,
+        )
         value = self._value_from_replacement(replacement, default_value, bundle)
         return EnvVariableSuggestion(
             name=name,
             group=str(item.get("group", "")).strip() or "项目配置",
-            source_file=str(item.get("sourceFile", "")).strip(),
+            source_file=source_file,
             source_path=str(item.get("sourcePath", "")).strip(),
             description=str(item.get("description", "")).strip(),
             sensitive=bool(item.get("sensitive", False)),
@@ -512,6 +637,32 @@ class OpenAIConfigAnalysisService:
             replacement=replacement,
             value=value,
         )
+
+    @staticmethod
+    def _resolve_source_file(source_file: str, selected_files: list[str]) -> str:
+        """将模型返回的文件名安全映射回本次勾选文件的真实相对路径。"""
+        normalized_source = source_file.replace("\\", "/").lstrip("./")
+        normalized_selected = {
+            item.replace("\\", "/").lstrip("./"): item
+            for item in selected_files
+        }
+        for normalized, original in normalized_selected.items():
+            if normalized.casefold() == normalized_source.casefold():
+                return original
+
+        source_name = Path(normalized_source).name.casefold()
+        matches = [
+            original
+            for normalized, original in normalized_selected.items()
+            if Path(normalized).name.casefold() == source_name
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise EnvironmentServiceError(
+                f"AI 返回的来源文件存在同名冲突：{source_file}"
+            )
+        return source_file
 
     def _normalize_variable_name(self, name: str, project_prefix: str) -> str:
         normalized = re.sub(r"[^A-Za-z0-9_]+", "_", name.strip()).upper().strip("_")
@@ -546,6 +697,116 @@ def default_project_prefix(project_name: str) -> str:
     return prefix or "PROJECT"
 
 
-def default_openai_api_key() -> str:
-    """API Key 只从进程环境读取，不持久化到本地配置。"""
-    return os.environ.get("OPENAI_API_KEY", "")
+class ConfigArtifactService:
+    """生成配置交付物，并以可预览、可备份的方式改写简单键值配置。"""
+
+    def export_env_example(
+        self,
+        target: Path,
+        suggestions: list[EnvVariableSuggestion],
+    ) -> None:
+        """导出不含真实敏感值的 .env.example 文件。"""
+        lines = [
+            f"{item.name}=" if item.sensitive else f"{item.name}={item.default_value}"
+            for item in suggestions
+        ]
+        self._write_utf8(target, "\n".join(lines) + "\n")
+
+    def export_markdown(
+        self,
+        target: Path,
+        project_name: str,
+        suggestions: list[EnvVariableSuggestion],
+    ) -> None:
+        """导出便于项目交接的环境变量说明。"""
+        grouped: dict[str, list[EnvVariableSuggestion]] = {}
+        for item in suggestions:
+            grouped.setdefault(item.group or "项目配置", []).append(item)
+        lines = [f"# {project_name} 环境变量配置", ""]
+        for group, items in grouped.items():
+            lines.extend([f"## {group}", "", "| 变量名 | 必填 | 默认值 | 说明 |", "|---|---:|---|---|"])
+            for item in items:
+                default = "无" if item.sensitive or not item.default_value else item.default_value
+                required = "是" if item.required else "否"
+                lines.append(f"| {item.name} | {required} | {default} | {item.description} |")
+            lines.append("")
+        self._write_utf8(target, "\n".join(lines))
+
+    def build_rewrite_preview(
+        self,
+        suggestions: list[EnvVariableSuggestion],
+        files: list[ProjectConfigFile],
+    ) -> tuple[dict[Path, str], str]:
+        """仅替换来源文件中唯一匹配的键值行，避免不确定的批量修改。"""
+        by_path = {item.relative_path: item for item in files}
+        changed: dict[Path, str] = {}
+        diff_parts: list[str] = []
+        for relative_path, source in by_path.items():
+            related = [item for item in suggestions if item.source_file == relative_path]
+            if not related:
+                continue
+            before = source.content
+            after = before
+            for item in related:
+                key = item.source_path.rsplit(".", 1)[-1]
+                # 限定行首键名；同一键出现多次时不改写，交由用户手动处理。
+                pattern = re.compile(rf"^(?P<indent>\s*){re.escape(key)}(?P<sep>\s*[:=]).*$", re.MULTILINE)
+                matches = list(pattern.finditer(after))
+                if len(matches) != 1:
+                    continue
+                match = matches[0]
+                replacement = f"{match.group('indent')}{key}{match.group('sep')} {item.replacement}"
+                after = after[:match.start()] + replacement + after[match.end():]
+            if after != before:
+                changed[source.path] = after
+                diff_parts.extend(unified_diff(before.splitlines(), after.splitlines(), fromfile=relative_path, tofile=relative_path, lineterm=""))
+        return changed, "\n".join(diff_parts)
+
+    def apply_rewrite(self, changes: dict[Path, str]) -> list[Path]:
+        """先创建同目录时间戳备份，再写入已确认的改动。"""
+        backups: list[Path] = []
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        for path, content in changes.items():
+            backup = path.with_name(f"{path.name}.{stamp}.envpilot.bak")
+            shutil.copy2(path, backup)
+            backups.append(backup)
+            self._write_utf8(path, content)
+        return backups
+
+    @staticmethod
+    def _write_utf8(path: Path, content: str) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8", newline="")
+        except OSError as error:
+            raise EnvironmentServiceError(f"写入文件失败：{path.name}，{error}") from error
+
+
+class AiConnectionService:
+    """负责 AI 服务连通性检测与模型列表读取，不记录密钥。"""
+
+    def test(self, base_url: str, api_key: str) -> str:
+        models = self.models(base_url, api_key)
+        return f"连接成功，可用模型 {len(models)} 个"
+
+    def models(self, base_url: str, api_key: str) -> list[str]:
+        if not base_url.strip() or not api_key.strip():
+            raise EnvironmentServiceError("请填写模型地址和 API Key")
+        endpoint = base_url.rstrip("/") + "/models"
+        request = urllib.request.Request(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_key.strip()}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            raise EnvironmentServiceError(f"连接测试失败：HTTP {error.code}") from error
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            raise EnvironmentServiceError(f"连接测试失败：{error}") from error
+        models = payload.get("data", [])
+        return sorted(
+            [str(item.get("id", "")) for item in models if isinstance(item, dict) and item.get("id")],
+            key=str.casefold,
+        )

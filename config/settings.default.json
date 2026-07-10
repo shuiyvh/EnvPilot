@@ -1,5 +1,9 @@
 {
   "theme": "light",
   "allow_sensitive_copy": false,
-  "default_export_directory": ""
+  "default_export_directory": "",
+  "ai_provider": "openai",
+  "ai_base_url": "https://api.openai.com/v1",
+  "ai_api_key_encrypted": "",
+  "ai_model": "gpt-4.1-mini"
 }
