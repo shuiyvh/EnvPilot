@@ -1,10 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
 qfluent_datas, qfluent_binaries, qfluent_hidden_imports = collect_all(
     "qfluentwidgets"
+)
+qt_translation_datas = collect_data_files(
+    "PySide6",
+    includes=["translations/qtbase_zh_CN.qm"],
 )
 
 analysis = Analysis(
@@ -15,6 +19,7 @@ analysis = Analysis(
         ("resources", "resources"),
         ("config", "config"),
         *qfluent_datas,
+        *qt_translation_datas,
     ],
     hiddenimports=qfluent_hidden_imports,
     hookspath=[],

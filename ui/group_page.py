@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
 
 from service.errors import EnvironmentServiceError
 from service.group_service import GroupService
+from ui.message_box import AppMessageBox
+from ui.toast import ToastManager
 
 
 class GroupPage(QWidget):
@@ -99,7 +101,10 @@ class GroupPage(QWidget):
         name, accepted = QInputDialog.getText(self, "新建分组", "分组名称")
         if not accepted:
             return
-        self._run_change(lambda: self._service.create_group(name))
+        self._run_change(
+            lambda: self._service.create_group(name),
+            f"已新建分组：{name.strip()}",
+        )
 
     def _rename_group(self) -> None:
         current = self._group_list.currentItem()
@@ -114,14 +119,15 @@ class GroupPage(QWidget):
         if not accepted:
             return
         self._run_change(
-            lambda: self._service.rename_group(current.text(), name)
+            lambda: self._service.rename_group(current.text(), name),
+            f"已重命名分组：{current.text()} -> {name.strip()}",
         )
 
     def _delete_group(self) -> None:
         current = self._group_list.currentItem()
         if not current:
             return
-        answer = QMessageBox.warning(
+        answer = AppMessageBox.warning(
             self,
             "删除分组",
             f"确定删除分组“{current.text()}”吗？分组内的环境变量不会被删除。",
@@ -130,13 +136,14 @@ class GroupPage(QWidget):
         )
         if answer == QMessageBox.StandardButton.Yes:
             self._run_change(
-                lambda: self._service.delete_group(current.text())
+                lambda: self._service.delete_group(current.text()),
+                f"已删除分组：{current.text()}",
             )
 
     def _add_member(self) -> None:
         current = self._group_list.currentItem()
         if not current:
-            QMessageBox.information(self, "添加变量", "请先选择一个分组")
+            ToastManager.info(self, "添加变量：请先选择一个分组")
             return
         candidates = [
             name
@@ -144,7 +151,7 @@ class GroupPage(QWidget):
             if name not in self._service.members(current.text())
         ]
         if not candidates:
-            QMessageBox.information(self, "添加变量", "没有可添加的环境变量")
+            ToastManager.info(self, f"添加变量：分组“{current.text()}”没有可添加的环境变量")
             return
         name, accepted = QInputDialog.getItem(
             self,
@@ -156,7 +163,8 @@ class GroupPage(QWidget):
         )
         if accepted:
             self._run_change(
-                lambda: self._service.assign(current.text(), name)
+                lambda: self._service.assign(current.text(), name),
+                f"已添加环境变量到分组：{name}",
             )
 
     def _remove_member(self) -> None:
@@ -165,21 +173,23 @@ class GroupPage(QWidget):
         if not group or not member:
             return
         self._run_change(
-            lambda: self._service.remove(group.text(), member.text())
+            lambda: self._service.remove(group.text(), member.text()),
+            f"已从分组移出环境变量：{member.text()}",
         )
 
     def _load_members(self, group_name: str) -> None:
         self._member_list.clear()
         self._member_list.addItems(self._service.members(group_name))
 
-    def _run_change(self, operation) -> None:
+    def _run_change(self, operation, success_message: str) -> None:
         try:
             operation()
         except EnvironmentServiceError as error:
-            QMessageBox.warning(self, "分组操作失败", str(error))
+            ToastManager.error(self, f"分组操作失败：{error}")
             return
         self.refresh()
         self.groups_changed.emit()
+        ToastManager.success(self, success_message)
 
     @staticmethod
     def _exact_match():

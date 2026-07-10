@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
 from model.settings import AppSettings
 from service.errors import EnvironmentServiceError
 from service.settings_service import SettingsService
+from ui.toast import ToastManager
 
 
 class SettingsPage(QWidget):
@@ -94,7 +94,7 @@ class SettingsPage(QWidget):
         try:
             self._service.save(settings)
         except EnvironmentServiceError as error:
-            QMessageBox.warning(self, "保存设置失败", str(error))
+            ToastManager.error(self, f"保存设置失败：{error}")
             return
         self.settings_changed.emit(settings)
-        QMessageBox.information(self, "设置", "设置已保存")
+        ToastManager.success(self, "设置保存成功")

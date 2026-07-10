@@ -31,9 +31,12 @@ from service.registry_service import RegistryService
 from service.settings_service import SettingsService
 from service.transfer_service import TransferService
 from ui.group_page import GroupPage
+from ui.message_box import AppMessageBox, apply_message_box_style
 from ui.overview_page import OverviewPage
+from ui.project_config_page import ProjectConfigPage
 from ui.settings_page import SettingsPage
 from ui.test_page import TestPage
+from ui.toast import ToastManager
 from ui.variable_dialog import VariableDialog
 from ui.variable_page import VariablePage
 from utils.app_paths import AppPaths
@@ -50,6 +53,7 @@ class MainWindow(QMainWindow):
         self._settings_service = SettingsService(paths.config_dir)
         self._transfer_service = TransferService(self._environment_service)
         self._recent_actions: list[str] = []
+        self._toast_manager: ToastManager | None = None
         self.setWindowTitle("EnvPilot")
         self.setWindowIcon(QIcon(str(paths.resource("envpilot.ico"))))
         self.resize(1200, 800)
@@ -67,7 +71,7 @@ class MainWindow(QMainWindow):
         if startup_warnings:
             QTimer.singleShot(
                 0,
-                lambda: QMessageBox.warning(
+                lambda: AppMessageBox.warning(
                     self,
                     "配置已恢复",
                     "\n".join(startup_warnings),
@@ -87,9 +91,15 @@ class MainWindow(QMainWindow):
         self._variable_page.export_requested.connect(self._export_variables)
         self._variable_page.edit_requested.connect(self._edit_variable)
         self._variable_page.copy_requested.connect(self._copy_variable)
+        self._variable_page.copy_yaml_requested.connect(self._copy_yaml_reference)
         self._variable_page.delete_requested.connect(self._delete_variable)
         self._group_page = GroupPage(self._group_service)
         self._group_page.groups_changed.connect(self._reload_groups)
+        self._project_config_page = ProjectConfigPage(
+            self._environment_service,
+            self._group_service,
+        )
+        self._project_config_page.variables_changed.connect(self._variable_page_refresh)
         self._overview_page = OverviewPage()
         self._settings_page = SettingsPage(self._settings_service)
         self._test_page = TestPage()
@@ -108,7 +118,7 @@ class MainWindow(QMainWindow):
 
         self._navigation_group = QButtonGroup(self)
         self._navigation_group.setExclusive(True)
-        for name in ("概览", "变量管理", "分组管理", "设置", "测试"):
+        for name in ("概览", "变量管理", "项目配置", "分组管理", "设置", "测试"):
             button = self._navigation_button(name, sidebar)
             sidebar_layout.addWidget(button)
             self._navigation_group.addButton(button)
@@ -140,7 +150,9 @@ class MainWindow(QMainWindow):
 
         refresh_button = QPushButton("↻  刷新环境变量", sidebar)
         refresh_button.setObjectName("refreshButton")
-        refresh_button.clicked.connect(self._variable_page_refresh)
+        refresh_button.clicked.connect(
+            lambda: self._variable_page_refresh(show_toast=True)
+        )
         sidebar_layout.addWidget(refresh_button)
         version = QLabel("  v0.1.0", sidebar)
         version.setObjectName("versionLabel")
@@ -153,6 +165,7 @@ class MainWindow(QMainWindow):
         )
         self._stack.addWidget(self._overview_page)
         self._stack.addWidget(self._variable_page)
+        self._stack.addWidget(self._project_config_page)
         self._stack.addWidget(self._group_page)
         self._stack.addWidget(self._settings_page)
         self._stack.addWidget(self._test_page)
@@ -161,7 +174,13 @@ class MainWindow(QMainWindow):
         root.addWidget(self._stack, 1)
 
         self.setCentralWidget(container)
+        self._toast_manager = ToastManager(container)
         self._apply_style()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._toast_manager:
+            self._toast_manager.relayout()
 
     def _navigation_button(
         self,
@@ -199,6 +218,10 @@ class MainWindow(QMainWindow):
             self._group_page.refresh()
             self._stack.setCurrentWidget(self._group_page)
             return
+        if page_name == "项目配置":
+            self._project_config_page.refresh_groups()
+            self._stack.setCurrentWidget(self._project_config_page)
+            return
         if page_name == "设置":
             self._settings_page.load()
             self._stack.setCurrentWidget(self._settings_page)
@@ -227,13 +250,18 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentWidget(self._variable_page)
         self._variable_page.select_group(group_name)
 
-    def _variable_page_refresh(self) -> None:
+    def _variable_page_refresh(self, show_toast: bool = False) -> None:
         self._stack.setCurrentWidget(self._variable_page)
-        self._variable_page.refresh()
+        refreshed = self._variable_page.refresh()
         self._group_service.prune_missing(
             set(self._variable_page.variable_names)
         )
         self._reload_groups()
+        if show_toast and refreshed:
+            ToastManager.success(
+                self,
+                f"系统环境变量刷新完成，共读取 {len(self._variable_page.variables)} 项",
+            )
 
     def _reload_groups(self) -> None:
         groups = self._group_service.list_groups()
@@ -243,6 +271,7 @@ class MainWindow(QMainWindow):
         self._group_page.set_available_variables(
             self._variable_page.variable_names
         )
+        self._project_config_page.refresh_groups()
         self._reload_group_buttons()
 
     def _reload_group_buttons(self) -> None:
@@ -271,19 +300,20 @@ class MainWindow(QMainWindow):
         try:
             self._group_service.create_group(name)
         except EnvironmentServiceError as error:
-            QMessageBox.warning(self, "新建分组失败", str(error))
+            ToastManager.error(self, f"新建分组失败：{error}")
             return
         self._reload_groups()
         self._select_group(name.strip())
+        ToastManager.success(self, f"已新建分组：{name.strip()}")
 
     def _export_variables(self) -> None:
         variables = self._variable_page.variables
         if not variables:
-            QMessageBox.information(self, "导出环境变量", "当前没有可导出的变量")
+            ToastManager.info(self, "导出环境变量：当前没有可导出的变量")
             return
         sensitive_count = sum(variable.sensitive for variable in variables)
         if sensitive_count:
-            answer = QMessageBox.warning(
+            answer = AppMessageBox.warning(
                 self,
                 "导出包含敏感变量",
                 f"导出内容包含 {sensitive_count} 个可能的密钥、令牌或密码，"
@@ -320,15 +350,11 @@ class MainWindow(QMainWindow):
                 variables,
             )
         except EnvironmentServiceError as error:
-            QMessageBox.warning(self, "导出失败", str(error))
+            ToastManager.error(self, f"导出失败：{error}")
             return
         logging.info("导出环境变量成功：数量=%s", len(variables))
         self._recent_actions.append(f"导出 {len(variables)} 个环境变量")
-        QMessageBox.information(
-            self,
-            "导出成功",
-            f"已导出 {len(variables)} 个环境变量。",
-        )
+        ToastManager.success(self, f"已导出环境变量：{len(variables)} 项")
 
     def _import_variables(self) -> None:
         selected_path, _ = QFileDialog.getOpenFileName(
@@ -344,19 +370,17 @@ class MainWindow(QMainWindow):
                 Path(selected_path)
             )
         except EnvironmentServiceError as error:
-            QMessageBox.warning(self, "导入文件无效", str(error))
+            ToastManager.error(self, f"导入文件无效：{error}")
             return
         if not imported:
-            QMessageBox.information(self, "导入环境变量", "导入文件中没有变量")
+            ToastManager.info(self, "导入环境变量：文件中没有变量")
             return
         if any(
             variable.scope.value == "SYSTEM" for variable in imported
         ) and not RegistryService.is_administrator():
-            QMessageBox.warning(
+            ToastManager.error(
                 self,
-                "需要管理员权限",
-                "导入文件包含系统变量。为避免只导入部分数据，"
-                "请以管理员身份重新运行 EnvPilot 后再导入。",
+                "导入失败：导入文件包含系统变量，请以管理员身份重新运行 EnvPilot",
             )
             return
 
@@ -372,6 +396,7 @@ class MainWindow(QMainWindow):
             if len(conflicts) > 8:
                 conflict_names += f" 等 {len(conflicts)} 项"
             message_box = QMessageBox(self)
+            apply_message_box_style(message_box)
             message_box.setWindowTitle("发现同名变量")
             message_box.setIcon(QMessageBox.Icon.Warning)
             message_box.setText(
@@ -408,12 +433,14 @@ class MainWindow(QMainWindow):
         failure_text = ""
         if result.failures:
             failure_text = "\n\n失败项：\n" + "\n".join(result.failures[:10])
-        QMessageBox.information(
-            self,
-            "导入完成",
-            f"成功 {result.succeeded} 项，跳过 {result.skipped} 项，"
-            f"失败 {len(result.failures)} 项。{failure_text}",
+        import_message = (
+            f"导入环境变量完成：成功 {result.succeeded} 项，"
+            f"跳过 {result.skipped} 项，失败 {len(result.failures)} 项"
         )
+        if result.failures:
+            ToastManager.warning(self, f"{import_message}{failure_text}")
+        else:
+            ToastManager.success(self, import_message)
         logging.info(
             "导入环境变量完成：成功=%s，跳过=%s，失败=%s",
             result.succeeded,
@@ -445,7 +472,7 @@ class MainWindow(QMainWindow):
         """执行保存编排，关键变量修改前额外确认。"""
         name = dialog.variable_name.strip()
         if name.casefold() == "path":
-            answer = QMessageBox.warning(
+            answer = AppMessageBox.warning(
                 self,
                 "确认修改 PATH",
                 "PATH 是关键系统变量，错误修改可能导致程序无法启动。"
@@ -482,6 +509,7 @@ class MainWindow(QMainWindow):
                 name or "<空名称>",
                 error,
             )
+            ToastManager.error(self, f"保存失败：{name or '未命名变量'}，{error}")
             dialog.show_error(str(error))
             return
 
@@ -500,14 +528,14 @@ class MainWindow(QMainWindow):
             if original_group:
                 self._group_service.assign(original_group, saved.name)
         self._variable_page_refresh()
-        QMessageBox.information(self, "保存成功", f"环境变量“{saved.name}”已保存")
+        ToastManager.success(self, f"环境变量保存成功：{saved.name}")
 
     def _copy_variable(self, variable: EnvironmentVariable) -> None:
         if (
             variable.sensitive
             and not self._settings_service.settings.allow_sensitive_copy
         ):
-            answer = QMessageBox.warning(
+            answer = AppMessageBox.warning(
                 self,
                 "复制敏感变量",
                 "该变量可能包含密钥、令牌或密码。复制后内容会进入系统剪贴板，"
@@ -525,9 +553,20 @@ class MainWindow(QMainWindow):
             variable.scope.display_name,
         )
         self._recent_actions.append(f"复制变量：{variable.name}")
+        ToastManager.success(self, f"已复制环境变量值：{variable.name}")
+
+    def _copy_yaml_reference(self, variable: EnvironmentVariable) -> None:
+        QApplication.clipboard().setText(f"${{{variable.name}}}")
+        logging.info(
+            "复制 YML 环境变量引用成功：变量=%s，作用域=%s",
+            variable.name,
+            variable.scope.display_name,
+        )
+        self._recent_actions.append(f"复制 YML 引用：{variable.name}")
+        ToastManager.success(self, f"已复制 YML 环境变量引用：{variable.name}")
 
     def _delete_variable(self, variable: EnvironmentVariable) -> None:
-        answer = QMessageBox.warning(
+        answer = AppMessageBox.warning(
             self,
             "确认删除环境变量",
             f"确定删除“{variable.name}”吗？此操作会立即修改 Windows 注册表。",
@@ -545,7 +584,7 @@ class MainWindow(QMainWindow):
                 variable.scope.display_name,
                 error,
             )
-            QMessageBox.warning(self, "删除失败", str(error))
+            ToastManager.error(self, f"删除失败：{variable.name}，{error}")
             return
         logging.info(
             "删除环境变量成功：变量=%s，作用域=%s",
@@ -556,6 +595,7 @@ class MainWindow(QMainWindow):
             f"删除 {variable.scope.display_name}：{variable.name}"
         )
         self._variable_page_refresh()
+        ToastManager.success(self, f"已删除环境变量：{variable.name}")
 
     @staticmethod
     def _create_placeholder_page(title: str, description: str) -> QWidget:
@@ -698,6 +738,58 @@ class MainWindow(QMainWindow):
                 border: 1px solid #d0d5dd;
                 border-radius: 6px;
                 background: #ffffff;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #d4dce7;
+                min-height: 40px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #aebaca;
+            }
+            QScrollBar::handle:vertical:pressed {
+                background: #8291a5;
+            }
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0;
+                background: transparent;
+                border: none;
+            }
+            QScrollBar::add-page:vertical,
+            QScrollBar::sub-page:vertical {
+                background: transparent;
+            }
+            QScrollBar:horizontal {
+                background: transparent;
+                height: 8px;
+                margin: 0 4px 2px 4px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #d4dce7;
+                min-width: 40px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #aebaca;
+            }
+            QScrollBar::handle:horizontal:pressed {
+                background: #8291a5;
+            }
+            QScrollBar::add-line:horizontal,
+            QScrollBar::sub-line:horizontal {
+                width: 0;
+                background: transparent;
+                border: none;
+            }
+            QScrollBar::add-page:horizontal,
+            QScrollBar::sub-page:horizontal {
+                background: transparent;
             }
             """
         )

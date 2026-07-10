@@ -1,0 +1,551 @@
+"""项目配置扫描、本地脱敏和 AI 分析服务。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from model.project_config import (
+    ConfigAnalysisResult,
+    ConfigRiskItem,
+    EnvVariableSuggestion,
+    MaskedConfigBundle,
+    ProjectConfigFile,
+    SensitiveFinding,
+)
+from service.errors import EnvironmentServiceError
+
+
+class ProjectConfigScanService:
+    """扫描项目目录中适合分析的配置文件。"""
+
+    SUPPORTED_NAMES = {
+        ".env",
+        ".env.development",
+        ".env.production",
+        ".env.local",
+        "application.yml",
+        "application.yaml",
+        "application.properties",
+        "bootstrap.yml",
+        "bootstrap.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "nginx.conf",
+        "settings.xml",
+    }
+    SUPPORTED_PATTERNS = (
+        re.compile(r"application-[\w.-]+\.(?:yml|yaml|properties)$", re.IGNORECASE),
+        re.compile(r"vite\.config\.[\w.]+$", re.IGNORECASE),
+        re.compile(r"\.env\.[\w.-]+$", re.IGNORECASE),
+    )
+    IGNORED_DIRECTORIES = {
+        ".git",
+        ".idea",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+        "target",
+    }
+
+    def scan(self, target: Path) -> list[ProjectConfigFile]:
+        if not target.exists():
+            raise EnvironmentServiceError(f"项目路径不存在：{target}")
+        paths = self._candidate_paths(target)
+        files: list[ProjectConfigFile] = []
+        root = target if target.is_dir() else target.parent
+        for path in paths:
+            try:
+                content = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                try:
+                    content = path.read_text(encoding="utf-8-sig")
+                except UnicodeError as error:
+                    raise EnvironmentServiceError(
+                        f"配置文件编码不是 UTF-8，无法分析：{path.name}"
+                    ) from error
+            except OSError as error:
+                raise EnvironmentServiceError(f"读取配置文件失败：{error}") from error
+            files.append(
+                ProjectConfigFile(
+                    path=path,
+                    relative_path=str(path.relative_to(root)).replace("\\", "/"),
+                    content=content,
+                )
+            )
+        return files
+
+    def _candidate_paths(self, target: Path) -> list[Path]:
+        if target.is_file():
+            if not self._is_supported(target):
+                raise EnvironmentServiceError(f"暂不支持该配置文件：{target.name}")
+            return [target]
+
+        candidates: list[Path] = []
+        for path in target.rglob("*"):
+            if any(part in self.IGNORED_DIRECTORIES for part in path.parts):
+                continue
+            if path.is_file() and self._is_supported(path):
+                candidates.append(path)
+        return sorted(candidates, key=lambda item: str(item).casefold())
+
+    def _is_supported(self, path: Path) -> bool:
+        name = path.name
+        if name in self.SUPPORTED_NAMES:
+            return True
+        return any(pattern.match(name) for pattern in self.SUPPORTED_PATTERNS)
+
+
+class SensitiveMaskService:
+    """在本机完成脱敏，模型只能看到占位符。"""
+
+    SENSITIVE_KEYWORDS = {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "access-key",
+        "accesskey",
+        "secret-key",
+        "secretkey",
+        "api-key",
+        "apikey",
+        "private-key",
+        "client-secret",
+        "authorization",
+        "cookie",
+        "session",
+        "jdbc-url",
+        "username",
+    }
+    CONTENT_PATTERNS = (
+        ("Bearer Token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")),
+        ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
+        ("数据库连接串", re.compile(r"\b(?:jdbc:)?(?:mysql|postgresql|redis|mongodb)://[^\s\"']+")),
+        ("URL 账号密码", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^@\s/]+@[^\s\"']+")),
+        ("IP 和端口", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}\b")),
+        ("长随机字符串", re.compile(r"\b[A-Za-z0-9_/-]{32,}\b")),
+    )
+
+    def mask(self, files: list[ProjectConfigFile]) -> MaskedConfigBundle:
+        bundle = MaskedConfigBundle(files=files, masked_contents={})
+        for file in files:
+            bundle.masked_contents[file.relative_path] = self._mask_content(
+                file,
+                bundle,
+            )
+        return bundle
+
+    def add_manual_line(
+        self,
+        bundle: MaskedConfigBundle,
+        relative_path: str,
+        line_number: int,
+    ) -> None:
+        content = bundle.masked_contents.get(relative_path)
+        if not content:
+            raise EnvironmentServiceError(f"未找到配置文件：{relative_path}")
+        lines = content.splitlines()
+        if line_number < 1 or line_number > len(lines):
+            raise EnvironmentServiceError("手动标记的行号超出文件范围")
+        lines[line_number - 1] = self._mask_line_value(
+            bundle,
+            relative_path,
+            line_number,
+            lines[line_number - 1],
+            "用户手动标记的遗漏敏感项",
+        )
+        bundle.masked_contents[relative_path] = "\n".join(lines)
+
+    def _mask_content(
+        self,
+        file: ProjectConfigFile,
+        bundle: MaskedConfigBundle,
+    ) -> str:
+        masked_lines: list[str] = []
+        for line_number, line in enumerate(file.content.splitlines(), start=1):
+            key = self._extract_key(line)
+            if key and self._is_sensitive_key(key):
+                masked_lines.append(
+                    self._mask_line_value(
+                        bundle,
+                        file.relative_path,
+                        line_number,
+                        line,
+                        f"敏感字段名：{key}",
+                    )
+                )
+                continue
+            masked_lines.append(
+                self._mask_content_patterns(
+                    bundle,
+                    file.relative_path,
+                    line_number,
+                    line,
+                )
+            )
+        return "\n".join(masked_lines)
+
+    def _mask_line_value(
+        self,
+        bundle: MaskedConfigBundle,
+        relative_path: str,
+        line_number: int,
+        line: str,
+        reason: str,
+    ) -> str:
+        separator = ":" if ":" in line else "=" if "=" in line else ""
+        if not separator:
+            return self._replace_whole_line(bundle, relative_path, line_number, line, reason)
+        prefix, value = line.split(separator, 1)
+        original = value.strip().strip("\"'")
+        if not original or original.startswith("__SENSITIVE_"):
+            return line
+        placeholder = self._next_placeholder(bundle, self._placeholder_kind(prefix))
+        bundle.mapping[placeholder] = original
+        masked_line = f"{prefix}{separator} {placeholder}" if separator == ":" else f"{prefix}={placeholder}"
+        bundle.findings.append(
+            SensitiveFinding(
+                placeholder=placeholder,
+                file=relative_path,
+                line=line_number,
+                reason=reason,
+                original_value=original,
+                masked_line=masked_line,
+            )
+        )
+        return masked_line
+
+    def _replace_whole_line(
+        self,
+        bundle: MaskedConfigBundle,
+        relative_path: str,
+        line_number: int,
+        line: str,
+        reason: str,
+    ) -> str:
+        placeholder = self._next_placeholder(bundle, "VALUE")
+        bundle.mapping[placeholder] = line.strip()
+        bundle.findings.append(
+            SensitiveFinding(
+                placeholder=placeholder,
+                file=relative_path,
+                line=line_number,
+                reason=reason,
+                original_value=line.strip(),
+                masked_line=placeholder,
+            )
+        )
+        return placeholder
+
+    def _mask_content_patterns(
+        self,
+        bundle: MaskedConfigBundle,
+        relative_path: str,
+        line_number: int,
+        line: str,
+    ) -> str:
+        masked = line
+        for reason, pattern in self.CONTENT_PATTERNS:
+            for match in list(pattern.finditer(masked)):
+                value = match.group(0)
+                if "__SENSITIVE_" in value:
+                    continue
+                placeholder = self._next_placeholder(bundle, "VALUE")
+                bundle.mapping[placeholder] = value
+                masked = masked.replace(value, placeholder, 1)
+                bundle.findings.append(
+                    SensitiveFinding(
+                        placeholder=placeholder,
+                        file=relative_path,
+                        line=line_number,
+                        reason=reason,
+                        original_value=value,
+                        masked_line=masked,
+                    )
+                )
+        return masked
+
+    def _next_placeholder(self, bundle: MaskedConfigBundle, kind: str) -> str:
+        index = len(bundle.mapping) + 1
+        return f"__SENSITIVE_{kind}_{index:03d}__"
+
+    def _extract_key(self, line: str) -> str:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            return ""
+        match = re.match(r"([\w.-]+)\s*[:=]", stripped)
+        return match.group(1) if match else ""
+
+    def _is_sensitive_key(self, key: str) -> bool:
+        normalized = key.replace("_", "-").casefold()
+        compact = normalized.replace("-", "")
+        tokens = {
+            token
+            for token in re.split(r"[.\-_\s]+", normalized)
+            if token
+        }
+        return (
+            normalized in self.SENSITIVE_KEYWORDS
+            or compact in self.SENSITIVE_KEYWORDS
+            or bool(tokens & self.SENSITIVE_KEYWORDS)
+            or any(keyword in normalized for keyword in self.SENSITIVE_KEYWORDS)
+        )
+
+    def _placeholder_kind(self, key: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9]+", "_", key).strip("_").upper()
+        if "PASS" in normalized or "PWD" in normalized:
+            return "PASSWORD"
+        if "USER" in normalized:
+            return "USERNAME"
+        if "TOKEN" in normalized:
+            return "TOKEN"
+        if "KEY" in normalized:
+            return "KEY"
+        return "VALUE"
+
+
+class OpenAIConfigAnalysisService:
+    """调用 OpenAI Responses API 生成环境变量建议。"""
+
+    ENDPOINT = "https://api.openai.com/v1/responses"
+
+    def analyze(
+        self,
+        api_key: str,
+        model: str,
+        project_name: str,
+        project_prefix: str,
+        bundle: MaskedConfigBundle,
+        selected_files: list[str],
+    ) -> ConfigAnalysisResult:
+        if not api_key.strip():
+            raise EnvironmentServiceError("请先填写 OpenAI API Key 或设置 OPENAI_API_KEY")
+        payload = self._build_payload(model, project_name, project_prefix, bundle, selected_files)
+        request = urllib.request.Request(
+            self.ENDPOINT,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key.strip()}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="ignore")
+            raise EnvironmentServiceError(f"AI 分析请求失败：HTTP {error.code}，{detail}") from error
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            raise EnvironmentServiceError(f"AI 分析请求失败：{error}") from error
+        return self._parse_result(data, project_name, project_prefix, bundle)
+
+    def _build_payload(
+        self,
+        model: str,
+        project_name: str,
+        project_prefix: str,
+        bundle: MaskedConfigBundle,
+        selected_files: list[str],
+    ) -> dict[str, Any]:
+        file_text = "\n\n".join(
+            f"### FILE: {relative_path}\n{bundle.masked_contents[relative_path]}"
+            for relative_path in selected_files
+            if relative_path in bundle.masked_contents
+        )
+        return {
+            "model": model.strip() or "gpt-4.1-mini",
+            "input": [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是项目配置环境变量化助手。只能基于已脱敏配置结构生成建议，"
+                        "不得要求或还原真实敏感值。返回必须符合 JSON Schema。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"项目名称：{project_name}\n变量前缀：{project_prefix}\n"
+                        "请识别适合环境变量化的配置项，生成规范变量名、分组、说明、"
+                        "默认值和 Spring/YAML 风格 replacement。变量名必须全大写并使用下划线。"
+                        "如果配置值是 __SENSITIVE_*__ 占位符，defaultValue 必须返回该占位符，"
+                        "replacement 不要包含真实值。\n\n"
+                        f"{file_text}"
+                    ),
+                },
+            ],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "project_config_analysis",
+                    "strict": True,
+                    "schema": self._schema(),
+                }
+            },
+        }
+
+    def _schema(self) -> dict[str, Any]:
+        variable_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "name": {"type": "string"},
+                "group": {"type": "string"},
+                "sourceFile": {"type": "string"},
+                "sourcePath": {"type": "string"},
+                "description": {"type": "string"},
+                "sensitive": {"type": "boolean"},
+                "required": {"type": "boolean"},
+                "defaultValue": {"type": "string"},
+                "replacement": {"type": "string"},
+            },
+            "required": [
+                "name",
+                "group",
+                "sourceFile",
+                "sourcePath",
+                "description",
+                "sensitive",
+                "required",
+                "defaultValue",
+                "replacement",
+            ],
+        }
+        risk_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "level": {"type": "string"},
+                "file": {"type": "string"},
+                "path": {"type": "string"},
+                "message": {"type": "string"},
+            },
+            "required": ["level", "file", "path", "message"],
+        }
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "projectName": {"type": "string"},
+                "projectPrefix": {"type": "string"},
+                "variables": {"type": "array", "items": variable_schema},
+                "riskItems": {"type": "array", "items": risk_schema},
+                "ignoredItems": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": [
+                "projectName",
+                "projectPrefix",
+                "variables",
+                "riskItems",
+                "ignoredItems",
+            ],
+        }
+
+    def _parse_result(
+        self,
+        data: dict[str, Any],
+        project_name: str,
+        project_prefix: str,
+        bundle: MaskedConfigBundle,
+    ) -> ConfigAnalysisResult:
+        text = data.get("output_text", "")
+        if not text:
+            text = self._extract_output_text(data)
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise EnvironmentServiceError("AI 返回内容不是有效 JSON") from error
+        variables = [
+            self._parse_variable(item, project_prefix, bundle)
+            for item in payload.get("variables", [])
+            if isinstance(item, dict)
+        ]
+        risks = [
+            ConfigRiskItem(
+                level=str(item.get("level", "")),
+                file=str(item.get("file", "")),
+                path=str(item.get("path", "")),
+                message=str(item.get("message", "")),
+            )
+            for item in payload.get("riskItems", [])
+            if isinstance(item, dict)
+        ]
+        return ConfigAnalysisResult(
+            project_name=str(payload.get("projectName") or project_name),
+            project_prefix=str(payload.get("projectPrefix") or project_prefix),
+            variables=variables,
+            risk_items=risks,
+            ignored_items=[
+                str(item) for item in payload.get("ignoredItems", []) if item
+            ],
+        )
+
+    def _parse_variable(
+        self,
+        item: dict[str, Any],
+        project_prefix: str,
+        bundle: MaskedConfigBundle,
+    ) -> EnvVariableSuggestion:
+        name = self._normalize_variable_name(str(item.get("name", "")), project_prefix)
+        replacement = str(item.get("replacement", "")).strip()
+        default_value = str(item.get("defaultValue", "")).strip()
+        value = self._value_from_replacement(replacement, default_value, bundle)
+        return EnvVariableSuggestion(
+            name=name,
+            group=str(item.get("group", "")).strip() or "项目配置",
+            source_file=str(item.get("sourceFile", "")).strip(),
+            source_path=str(item.get("sourcePath", "")).strip(),
+            description=str(item.get("description", "")).strip(),
+            sensitive=bool(item.get("sensitive", False)),
+            required=bool(item.get("required", False)),
+            default_value=default_value,
+            replacement=replacement,
+            value=value,
+        )
+
+    def _normalize_variable_name(self, name: str, project_prefix: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9_]+", "_", name.strip()).upper().strip("_")
+        prefix = re.sub(r"[^A-Za-z0-9_]+", "_", project_prefix.strip()).upper().strip("_")
+        if prefix and normalized and not normalized.startswith(prefix + "_"):
+            normalized = f"{prefix}_{normalized}"
+        return normalized
+
+    def _value_from_replacement(
+        self,
+        replacement: str,
+        default_value: str,
+        bundle: MaskedConfigBundle,
+    ) -> str:
+        for placeholder, original in bundle.mapping.items():
+            if placeholder in replacement or placeholder == default_value:
+                return original
+        return default_value
+
+    def _extract_output_text(self, data: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for output in data.get("output", []):
+            for content in output.get("content", []):
+                if content.get("type") in {"output_text", "text"}:
+                    parts.append(str(content.get("text", "")))
+        return "".join(parts)
+
+
+def default_project_prefix(project_name: str) -> str:
+    """根据项目名生成默认环境变量前缀。"""
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", project_name).upper().strip("_")
+    return prefix or "PROJECT"
+
+
+def default_openai_api_key() -> str:
+    """API Key 只从进程环境读取，不持久化到本地配置。"""
+    return os.environ.get("OPENAI_API_KEY", "")

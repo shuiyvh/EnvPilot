@@ -8,12 +8,13 @@ from logging.handlers import RotatingFileHandler
 import sys
 import traceback
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QLibraryInfo, Qt, QTranslator
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 from qfluentwidgets import Theme, setTheme
 
 from ui.main_window import MainWindow
+from ui.message_box import AppMessageBox
 from utils.app_paths import AppPaths
 
 
@@ -31,7 +32,7 @@ def handle_unhandled_exception(
         "应用发生未处理异常：%s",
         "".join(traceback.format_exception(exception_type, exception, exception_traceback)),
     )
-    QMessageBox.critical(
+    AppMessageBox.critical(
         None,
         "EnvPilot 运行异常",
         "应用遇到未处理的错误，请重新打开应用；如问题持续，请查看日志文件。",
@@ -70,15 +71,27 @@ def configure_windows_app_id() -> None:
         logging.warning("设置 Windows 应用标识失败，将使用系统默认标识")
 
 
+def install_qt_translations(app: QApplication) -> None:
+    """加载 Qt 基础中文翻译，覆盖系统对话框的内置按钮文案。"""
+    translator = QTranslator(app)
+    translations_dir = QLibraryInfo.path(
+        QLibraryInfo.LibraryPath.TranslationsPath
+    )
+    if translator.load("qtbase_zh_CN", translations_dir):
+        app.installTranslator(translator)
+        app._qtbase_translator = translator
+
+
 def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    install_qt_translations(app)
     try:
         paths = AppPaths.create()
     except OSError as error:
-        QMessageBox.critical(
+        AppMessageBox.critical(
             None,
             "EnvPilot 启动失败",
             f"无法创建用户数据目录，请检查目录权限或磁盘状态。\n原因：{error}",

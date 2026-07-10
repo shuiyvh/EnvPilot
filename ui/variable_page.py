@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLayout,
-    QMessageBox,
     QPushButton,
     QSizePolicy,
     QTableWidget,
@@ -26,6 +25,7 @@ from qfluentwidgets import PrimaryPushButton, SearchLineEdit
 from model.environment_variable import EnvironmentVariable, VariableScope
 from service.environment_service import EnvironmentService
 from service.errors import EnvironmentServiceError
+from ui.message_box import AppMessageBox
 from ui.stat_card import StatCard
 
 
@@ -39,6 +39,7 @@ class VariablePage(QWidget):
     export_requested = Signal()
     edit_requested = Signal(object)
     copy_requested = Signal(object)
+    copy_yaml_requested = Signal(object)
     delete_requested = Signal(object)
 
     PAGE_SIZE = 10
@@ -115,7 +116,12 @@ class VariablePage(QWidget):
         self._status = QLabel("正在读取环境变量…", self)
         self._status.setObjectName("stateLabel")
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(self._status)
+        # 空列表和读取状态需要承接主内容区剩余高度，避免上方工具区被重新分配到页面中部。
+        self._status.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
+        root.addWidget(self._status, 1)
 
         self._table = QTableWidget(0, 5, self)
         self._table.setObjectName("variableTable")
@@ -141,7 +147,7 @@ class VariablePage(QWidget):
         self._table.setColumnWidth(0, 180)
         self._table.setColumnWidth(2, 86)
         self._table.setColumnWidth(3, 92)
-        self._table.setColumnWidth(4, 150)
+        self._table.setColumnWidth(4, 250)
         root.addWidget(self._table, 1)
 
         footer = QHBoxLayout()
@@ -160,7 +166,7 @@ class VariablePage(QWidget):
         footer.addWidget(self._next_button)
         root.addLayout(footer)
 
-    def refresh(self) -> None:
+    def refresh(self) -> bool:
         """从 Windows 注册表重新读取数据并刷新全部联动区域。"""
         self._status.setText("正在读取环境变量…")
         self._status.show()
@@ -171,12 +177,13 @@ class VariablePage(QWidget):
             self._variables = []
             self._filtered = []
             self._status.setText(f"读取失败：{error}\n请检查注册表访问权限后重试")
-            QMessageBox.warning(self, "读取环境变量失败", str(error))
+            AppMessageBox.critical(self, "读取环境变量失败", f"读取环境变量失败：{error}")
             self._update_stats()
             self._render_table()
-            return
+            return False
         self._page = 1
         self._apply_filters()
+        return True
 
     @property
     def variable_names(self) -> list[str]:
@@ -301,6 +308,7 @@ class VariablePage(QWidget):
         for text, object_name, signal in (
             ("编辑", "linkButton", self.edit_requested),
             ("复制", "linkButton", self.copy_requested),
+            ("复制YML引用", "linkButton", self.copy_yaml_requested),
             ("删除", "dangerLinkButton", self.delete_requested),
         ):
             button = QPushButton(text, widget)

@@ -14,7 +14,7 @@ from service.errors import EnvironmentServiceError, ValidationError
 class GroupService:
     """管理本地分组；任何操作均不修改真实环境变量。"""
 
-    DEFAULT_NAMES = ("Java", "Python", "Node.js", "Docker", "AI Tools", "Custom")
+    DEFAULT_NAMES = ("默认分组",)
 
     def __init__(self, config_dir: Path) -> None:
         self._path = config_dir / "groups.json"
